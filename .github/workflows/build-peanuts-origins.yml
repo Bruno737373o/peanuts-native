@@ -66,11 +66,72 @@ jobs:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358"
 
       - name: Add Sonic Origins Plus (01009FB016286000) profile
+        env:
+          MAIN_ID: ${{ inputs.main_build_id }}
+          SUBSDK0_ID: ${{ inputs.subsdk0_build_id }}
+          SDK_ID: ${{ inputs.sdk_build_id }}
         run: |
-          python3 port_origins_to_peanuts.py --repo . \
-            --main-id "${{ inputs.main_build_id }}" \
-            --subsdk0-id "${{ inputs.subsdk0_build_id }}" \
-            --sdk-id "${{ inputs.sdk_build_id }}"
+          python3 - << 'EOF'
+          import os
+          from pathlib import Path
+
+          game_dir = Path("dm/games/01009FB016286000")
+          game_dir.mkdir(parents=True, exist_ok=True)
+
+          main_id = os.environ.get("MAIN_ID", "0" * 32).strip().lower() or ("0" * 32)
+          subsdk0_id = os.environ.get("SUBSDK0_ID", "0" * 32).strip().lower() or ("0" * 32)
+          sdk_id = os.environ.get("SDK_ID", "0" * 32).strip().lower() or ("0" * 32)
+          zero = "0" * 32
+
+          game_tsv = f"""# Sonic Origins / Sonic Origins Plus (01009FB016286000, update 2.0.2 = v393216)
+          # Perfil portado para o peanuts-native (Hedgehog Engine 2 + Retro Engine RSDKv5U).
+
+          # ---- Identity ----
+          title_id\t01009FB016286000
+          program_id\t01009FB016286000
+
+          # ---- App ----
+          name\tSonic Origins
+          ipa\tSonicOrigins.ipa
+          app_category\tpublic.app-category.games
+          pad_layout\tfull
+
+          # ---- Versions ----
+          build\tv0\t1.0.0\tmain={zero}\tsubsdk0={zero}\tsdk={zero}
+          build\tv393216\t2.0.2\tmain={main_id}\tsubsdk0={subsdk0_id}\tsdk={sdk_id}
+          package\tv393216
+          shader_versions\tv393216
+
+          # ---- Files ----
+          modules\tmain subsdk0 sdk
+          romfs_marker\tData.rsdk
+          zip_store\t.rsdk:.pac:.awb:.acb:.usm:.bfstm
+
+          # ---- Memory ----
+          mem_reserve\t0x100000000
+          mem_alias\t0xC0000000
+          mem_stack\t0x10000000
+          app_pool\t0x80000000
+          address_space\t39
+          mem_used\t0x6000000
+          baseline\t1
+
+          # ---- Frame rate ----
+          present_interval\tdisplay
+          fps_limit\t60
+          fps_limit_max\t120
+
+          # ---- Shader split ----
+          shader_groups\t/shader/=shader /raw/=raw
+          shader_note\tSonic Origins shaders (HE2 + RSDKv5U)
+          """
+          # Remove leading indentation from heredoc formatting
+          lines = [line[10:] if line.startswith("          ") else line for line in game_tsv.splitlines()]
+          (game_dir / "game.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+          (game_dir / "README.md").write_text("# Sonic Origins (`01009FB016286000`)\n\nPerfil provisório para Sonic Origins / Sonic Origins Plus.\n", encoding="utf-8", newline="\n")
+          (game_dir / "smoke.tsv").write_text("# Smoke check\nboot\t60\n", encoding="utf-8", newline="\n")
+          print("[OK] Perfil 01009FB016286000 criado.")
+          EOF
           sh peanuts/scripts/check-profiles.sh 01009FB016286000
           python3 dm/games/game.py header 01009FB016286000 /tmp/test_profile.h
 
