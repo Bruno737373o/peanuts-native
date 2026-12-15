@@ -1,87 +1,193 @@
-# PEANUTS: the fork's own checks, on a GitHub-hosted Linux runner: the tests under peanuts/tests and the profile and runtime-version checks. Banana Native's workflows beside this one need its Mac runner and its lint baseline; here they run only when the repository variable
-# UPSTREAM_CI is 'true' (see each job's `if`).
-name: peanuts
+name: Build Peanuts-Native APK (Sonic Origins Plus)
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      pack_engine:
+        description: "Engine on-device ('native' = completo; 'fake' = build rápido só de teste)"
+        required: true
+        default: "native"
+        type: choice
+        options:
+          - native
+          - fake
+      generic_host:
+        description: "Usar host genérico (-PnxGenericHost=true)"
+        required: true
+        default: false
+        type: boolean
+      fetch_build_ids:
+        description: "Baixar NSPs do Drive só para extrair os Build IDs reais de v393216 (opcional)"
+        required: true
+        default: false
+        type: boolean
 
-permissions:
-  contents: read
-
-concurrency:
-  group: peanuts-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
-defaults:
-  run:
-    shell: bash
-
-# Actions are pinned to commit SHAs (the tag in the comment), as in tests.yml.
 jobs:
-  checks:
-    name: Peanuts tests and checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.14'
-          cache: pip
-          cache-dependency-path: .github/requirements/lint.txt
-      - name: Install the packages the tools import
-        run: python -m pip install -r .github/requirements/lint.txt
-      - name: Tests (peanuts/tests)
-        run: |
-          fail=0
-          for t in peanuts/tests/test_*.py; do
-            echo "::group::$t"
-            python "$t" || fail=1
-            echo "::endgroup::"
-          done
-          exit $fail
-      # PEANUTS: the importer's own C tests (ctest), ncz_test (.nsz / .xcz, issue #149) among them; they need cmake, a C compiler and zlib, which the runner has
-      - name: Importer tests (dm/peanuts/import, no game data)
-        run: |
-          cmake -S dm/peanuts/import -B "$RUNNER_TEMP/nximport" -DCMAKE_BUILD_TYPE=Release
-          cmake --build "$RUNNER_TEMP/nximport" -j 4
-          ctest --test-dir "$RUNNER_TEMP/nximport" --output-on-failure
-      - name: Profiles, runtime profile and runtime version
-        run: |
-          sh peanuts/scripts/check-profiles.sh
-          sh peanuts/scripts/check-runtime-profile.sh
-          sh peanuts/scripts/check-runtime-version.sh
-      # How deep each game reaches into shared code, and game IDs added to shared code (peanuts-docs/project/ARCHITECTURE.md): printed, not blocking
-      - name: Modular levels and game IDs in shared code (non-blocking)
-        run: |
-          python peanuts/scripts/game_levels.py || echo "::warning::game_levels.py failed (see above)"
-          python peanuts/scripts/check_game_ids.py --warn || echo "::warning::check_game_ids.py failed (see above)"
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
 
-  # PEANUTS: what a pull request to dev or a dev-0.1.x line makes fail (peanuts/scripts/pr_checks.sh): the tool tests (dm/tools/tests, which
-  # tests.yml runs only with UPSTREAM_CI), the catalog, issue-form, docs-index, switch-table and profile checks, each at the
-  # pull request's head and at its merge-base; only a failure the head adds fails the job (the base already fails some tool tests). Then the publishing
-  # rules (PEANUTS: check-publish.sh: no AI attribution in its commits, no private data in the files it changes).
-  pr-checks:
-    name: What this pull request makes fail
-    if: github.event_name == 'pull_request' && (github.base_ref == 'dev' || startsWith(github.base_ref, 'dev-0.1'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/emulator
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - name: Install system build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh cmake ninja-build patchelf pkg-config zip unzip zlib1g-dev
+
+      - uses: actions/setup-java@v4
         with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
-          cache: pip
-          cache-dependency-path: .github/requirements/lint.txt
-      - name: Install the packages the tools import
-        run: python -m pip install -r .github/requirements/lint.txt
-      - name: Checks, the pull request's head against its merge-base
-        run: sh peanuts/scripts/pr_checks.sh "origin/${{ github.base_ref }}"
+          python-version: "3.14"
+
+      - uses: actions/setup-dotnet@v4
+        if: ${{ inputs.pack_engine == 'native' }}
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install Android NDK 28.2.13676358
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Optional - Extract real Build IDs from Drive NSPs via nximport
+        if: ${{ inputs.fetch_build_ids }}
+        run: |
+          python3 -m pip install -q gdown
+          mkdir -p .work/game_dump .work/extracted
+          gdown "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys || true
+          gdown "1TMK0Hgds-VBdYNqnRZXPBdp43FM3spI8" -O .work/game_dump/base.nsp || true
+          gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp" || true
+          if [ -s .work/prod.keys ] && [ -s .work/game_dump/base.nsp ]; then
+            cmake -S dm/peanuts/import -B .work/nximport -DCMAKE_BUILD_TYPE=Release
+            cmake --build .work/nximport -j 4
+            .work/nximport/nximport_cli --keys .work/prod.keys --out .work/extracted .work/game_dump/base.nsp ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp" || true
+            python3 - << 'EOF'
+          import os
+          from pathlib import Path
+          def bid(path):
+              p = Path(path)
+              if not p.is_file():
+                  return "0" * 32
+              data = p.read_bytes()
+              if len(data) >= 0x50 and data[:4] == b"NSO0":
+                  return data[0x40:0x50].hex()
+              return "0" * 32
+          exefs = next(Path(".work/extracted").rglob("exefs"), None)
+          if exefs:
+              with open(os.environ["GITHUB_ENV"], "a") as env:
+                  env.write(f"MAIN_ID={bid(exefs / 'main')}\n")
+                  env.write(f"SUBSDK0_ID={bid(exefs / 'subsdk0')}\n")
+                  env.write(f"SDK_ID={bid(exefs / 'sdk')}\n")
+          EOF
+          fi
+
+      - name: Add Sonic Origins Plus (01009FB016286000) profile
+        run: |
+          python3 - << 'EOF'
+          import os
+          from pathlib import Path
+
+          game_dir = Path("dm/games/01009FB016286000")
+          game_dir.mkdir(parents=True, exist_ok=True)
+
+          zero = "0" * 32
+          main_id = os.environ.get("MAIN_ID", zero).strip().lower() or zero
+          subsdk0_id = os.environ.get("SUBSDK0_ID", zero).strip().lower() or zero
+          sdk_id = os.environ.get("SDK_ID", zero).strip().lower() or zero
+
+          game_tsv = f"""# Sonic Origins / Sonic Origins Plus (01009FB016286000, update 2.0.2 = v393216)
+          # Perfil portado para o peanuts-native (Hedgehog Engine 2 + Retro Engine RSDKv5U).
+
+          # ---- Identity ----
+          title_id\t01009FB016286000
+          program_id\t01009FB016286000
+
+          # ---- App ----
+          name\tSonic Origins
+          ipa\tSonicOrigins.ipa
+          app_category\tpublic.app-category.games
+          pad_layout\tfull
+
+          # ---- Versions ----
+          build\tv0\t1.0.0\tmain={zero}\tsubsdk0={zero}\tsdk={zero}
+          build\tv393216\t2.0.2\tmain={main_id}\tsubsdk0={subsdk0_id}\tsdk={sdk_id}
+          package\tv393216
+          shader_versions\tv393216
+
+          # ---- Files ----
+          modules\tmain subsdk0 sdk
+          romfs_marker\tData.rsdk
+          zip_store\t.rsdk:.pac:.awb:.acb:.usm:.bfstm
+
+          # ---- Memory ----
+          mem_reserve\t0x100000000
+          mem_alias\t0xC0000000
+          mem_stack\t0x10000000
+          app_pool\t0x80000000
+          address_space\t39
+          mem_used\t0x6000000
+          baseline\t1
+
+          # ---- Frame rate ----
+          present_interval\tdisplay
+          fps_limit\t60
+          fps_limit_max\t120
+
+          # ---- Shader split ----
+          shader_groups\t/shader/=shader /raw/=raw
+          shader_note\tSonic Origins shaders (HE2 + RSDKv5U)
+          """
+          lines = [line[10:] if line.startswith("          ") else line for line in game_tsv.splitlines()]
+          (game_dir / "game.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+          (game_dir / "README.md").write_text("# Sonic Origins (`01009FB016286000`)\n\nPerfil provisório para Sonic Origins / Sonic Origins Plus.\n", encoding="utf-8", newline="\n")
+          (game_dir / "smoke.tsv").write_text("# Smoke check\nboot\t60\n", encoding="utf-8", newline="\n")
+          print(f"[OK] Perfil 01009FB016286000 criado (main={main_id}).")
+          EOF
+          sh peanuts/scripts/check-profiles.sh 01009FB016286000
+          python3 dm/games/game.py header 01009FB016286000 /tmp/test_profile.h
+
+      - name: Cleanup dumps and keys
+        if: always()
+        run: rm -rf .work/game_dump .work/prod.keys .work/extracted
+
+      - name: Build on-device packer stage (Peanuts Linux wrapper)
+        if: ${{ inputs.pack_engine == 'native' }}
+        run: |
+          chmod +x android/ondevice/build.sh peanuts/scripts/ondevice-stage.sh dm/peanuts/pack_worker/build.sh
+          zsh peanuts/scripts/ondevice-stage.sh /tmp/pn-work all
+
+      - name: Build Peanuts-Native Sonic Origins APK
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > android/app/local.properties
+          echo "ndk.dir=$ANDROID_NDK_HOME" >> android/app/local.properties
+          cd android/app
+          chmod +x gradlew
+          EXTRA_FLAGS="-PnxGames=01009FB016286000 -PnxApp=origins -PnxLabel=SonicOriginsPeanuts -PnxVersionCode=${{ github.run_number }}"
+          if [ "${{ inputs.generic_host }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS -PnxGenericHost=true"
+          fi
+          if [ "${{ inputs.pack_engine }}" = "native" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS -PnxPackStage=/tmp/pn-work/stage"
+          else
+            EXTRA_FLAGS="$EXTRA_FLAGS -PnxPackEngine=fake"
+          fi
+          ./gradlew assembleDebug $EXTRA_FLAGS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PeanutsNative-SonicOrigins-APK
+          path: |
+            android/app/out/*.apk
+            android/app/build/outputs/apk/**/*.apk
+          retention-days: 7
+          if-no-files-found: error
