@@ -165,11 +165,13 @@ jobs:
           zip_store\t.rsdk:.pac:.awb:.acb:.usm:.bfstm
 
           # ---- Memory ----
-          mem_reserve\t0x100000000
-          mem_alias\t0xC0000000
+          # Sonic Origins pediu SetHeapSize 0x79e00000 (~1.90 GB); com 0x140000000 - 0x80000000 - 0x10000000 sobram 2.75 GB para o heap.
+          mem_reserve\t0x140000000
+          mem_alias\t0x80000000
           mem_stack\t0x10000000
-          app_pool\t0x80000000
+          app_pool\t0xCD500000
           address_space\t39
+          sys_resource\t0x1000000
           mem_used\t0x6000000
           baseline\t1
 
