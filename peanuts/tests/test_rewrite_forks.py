@@ -29,19 +29,17 @@ def borrowed(names, workers, os_=os):
     return ns, calls
 
 
-def without_forks(src):
-    """patch_nso.py's text without its PEANUTS(upstream-candidate) spans that hold in_forks (a top-level one with the blank line before it): the file as
-    upstream has it"""
+def forks(src):
+    """The PEANUTS(upstream-candidate) spans of patch_nso.py's text that hold in_forks"""
     lines, out, i = src.split('\n'), [], 0
     while i < len(lines):
         if 'PEANUTS(upstream-candidate) begin' in lines[i]:
             j = next(k for k in range(i, len(lines)) if 'PEANUTS end' in lines[k])
             if any('in_forks' in l for l in lines[i:j + 1]):
-                if not lines[i].startswith(' ') and out and out[-1] == '': out.pop()
-                i = j + 1
+                out.append('\n'.join(lines[i:j + 1])); i = j + 1
                 continue
-        out.append(lines[i]); i += 1
-    return '\n'.join(out)
+        i += 1
+    return out
 
 
 def square_plus(a, b): return [a * a + b] * 3
@@ -242,20 +240,18 @@ class Wiring(unittest.TestCase):
     def test_in_parallel_takes_it_without_multiprocessing(self):
         self.assertIn('except ImportError: return in_forks(fn, jobs, phase)', SRC)
 
-    def test_the_file_before_it_counts_as_the_same_rewriter(self):
-        # the equivalent (scripts/pack_android.py EQUIV: a pack whose key was made with it counts as up to date) is the current file without the forks, and
-        # nothing else: only then does a rewrite with it come out the same. main's PR #164 changed the rewriter under this branch (2026-11-20), and the file
-        # kept here was still the one before #164: every pack rewritten before #164 would have counted as up to date, where main rewrites them. On dev 0.1.7
-        # #177 changed it again (its second pass, 2590f2d2), and 0.1.7 with #290's allocator cuts: the file kept was main's at 54b9ce16, and on dev 0.1.8 #481 changed the rewriter again (its worker processes on Windows) and keeps main's file as its own equivalent, so the one kept here is 0.1.8's at e13378e6; it follows every
-        # rewriter change on the branch this lands on
-        name = 'patch_nso.py.e13378e630c8'   # dev 0.1.8's file (e13378e6, #481); 0.1.7's, patch_nso.py.54b9ce16465e, is #481's equivalent and stays
-        equiv = REPO / 'dm/tools/rewriter_equiv' / name
-        self.assertTrue(equiv.is_file())
-        for before in ('6bc30f06074b', 'eaf706b807d5', '2590f2d24457'):   # the files before #164, before #177 and before #290
+    def test_the_kept_files_have_the_forks(self):
+        # every earlier patch_nso.py kept as an equivalent (scripts/pack_android.py EQUIV: a pack whose key was made with it counts as up to date) has the
+        # current file's in_forks spans, byte for byte: a file from before in_forks (#164, #177, #290 and 0.1.8's e13378e6 were such files) rewrites
+        # without them on a phone. The files kept are capped by dm/tools/tests/test_rewriter_equiv.py (the tools of the newest releases and of the
+        # commits since); the ones from before dev 0.1.10's speed round left with that cap, as no tool set of the window used them, and the rest when the
+        # Unity 2018 ThreadedStreamBuffer rule went on for every Unity 2018 module (their output differs there: test_rewriter_equiv.py Proof). None kept is fine
+        for before in ('6bc30f06074b', 'eaf706b807d5', '2590f2d24457', 'e13378e630c8',   # the files before #164, before #177, before #290, and #481's
+                       '6eb250120879', '927e362746e8', '92ddfa4de33d', 'c45809734f23', 'f9d6c1b9b897', 'fa6ed18daf1f'):   # before the rule ran on every Unity 2018 module
             self.assertFalse((REPO / f'dm/tools/rewriter_equiv/patch_nso.py.{before}').exists())
-        self.assertEqual(without_forks(SRC), equiv.read_text(encoding='utf-8'), f'{name} is not patch_nso.py without in_forks: the rewriter changed '
-                         'on the branch this is on; the equivalent is then its file (git show <its last commit>:dm/tools/patch_nso.py)')
-        self.assertIn(f'dm/tools/rewriter_equiv/{name}\t', (REPO / 'peanuts/upstream-unmarked.txt').read_text(encoding='utf-8'))
+        files = sorted((REPO / 'dm/tools/rewriter_equiv').glob('patch_nso.py.*'))
+        for f in files:
+            self.assertEqual(forks(f.read_text(encoding='utf-8')), forks(SRC), f'{f.name}: in_forks is not the current file\'s')
 
     def test_the_pack_script_runs_it_in_the_worker(self):
         pack = (REPO / 'scripts/pack_android.py').read_text(encoding='utf-8')

@@ -46,6 +46,19 @@ static NVNqueue *g_sq; static NVNcommandHandle g_sh; static NVNT_nvnQueueSubmitC
 static void *susp_thr(void *a) { (void)a; pthread_mutex_lock(&g_smu); atomic_store(&g_sstarted, 1); pthread_cond_broadcast(&g_scv); pthread_mutex_unlock(&g_smu); g_sub(g_sq, 1, &g_sh); atomic_store(&g_sdone, 1); return NULL; }
 static int wait_started(void) { struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 10; pthread_mutex_lock(&g_smu); while (!atomic_load(&g_sstarted) && pthread_cond_timedwait(&g_scv, &g_smu, &dl) == 0) {} int ok = atomic_load(&g_sstarted); pthread_mutex_unlock(&g_smu); return ok; }
 
+// nn::gfx's command memory dispatcher (Super Smash Bros. Ultimate 13.0.5 main+0x31be0): it calls the out-of-command-memory handler held in its user data without checking it
+typedef struct { void (*handler)(void *self, size_t *min_size); } gfx_cmdbuf;
+static gfx_cmdbuf g_gfx_cmdbuf;   // the game set no handler
+static int g_gfx_calls, g_gfx_back;
+static void gfx_dispatch(NVNcommandBuffer *c, NVNcommandBufferMemoryEvent ev, size_t minsz, void *data) {
+    (void)c; g_gfx_calls++;
+    if (ev != NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY) return;
+    gfx_cmdbuf *self = data; size_t arg = minsz;
+    void (*volatile h)(void *, size_t *) = self->handler;
+    h(self, &arg);   // a BLR to 0
+    g_gfx_back++;    // and not a tail call: the BLR returns here
+}
+
 static size_t tex_size3(int target, int fmt, int w, int h, int depth) {   // a layered or 3D texture's storage size
     NVNtextureBuilder tb;
     P(nvnTextureBuilderSetDevice)(&tb, &dev); P(nvnTextureBuilderSetDefaults)(&tb); P(nvnTextureBuilderSetTarget)(&tb, target);
@@ -554,44 +567,79 @@ int main(void) {
         EXPECT("lists of 56..504 bytes stay in their 512 (no host segment)", (504 - 56) / 8 + 1, jumps_fit);
         P(nvnCommandBufferFinalize)(&c3); P(nvnMemoryPoolFinalize)(&mp);
     }
-    // 5b''. Host segment sizes (hostseg_size), as Super Mario Odyssey grants 512 bytes from an empty pool before recording: such a grant gets a HOSTSEG_SMALL segment; a recording
-    //       that outgrows it with no callback JUMPs into a full one and replays whole through its first handle; a record larger than HOSTSEG_SZ gets a segment that holds it;
-    //       a free small segment is not taken for a full one, and the cap counts every segment's bytes
+    // PEANUTS begin: #807, rooms for empty-pool grants
+    // 5b''. Host segment sizes (hostseg_size) and rooms (cmdarena_grant), as Super Mario Odyssey grants 512 bytes from an empty pool before recording: such a grant gets a room of
+    //       HOSTSEG_SMALL; a recording that outgrows it with no callback JUMPs into a full segment and replays whole through its first handle, and the next grant does not land
+    //       on that JUMP; a list that ends in its room gives the tail back and the next grant starts at its END; a record larger than HOSTSEG_SZ gets a segment that holds it;
+    //       the cap counts every segment's and chunk's bytes
     {
         NVNcommandBuffer c4, c5; P(nvnCommandBufferInitialize)(&c4, &dev); P(nvnCommandBufferInitialize)(&c5, &dev);
-        EXPECT("empty pool, 512 bytes, outside a recording: a small segment", HOSTSEG_SMALL, hostseg_size(CB(&c4), 1, 512));
         EXPECT("empty pool, 0 bytes: a full segment", HOSTSEG_SZ, hostseg_size(CB(&c4), 1, 0));
         EXPECT("empty pool, more than HOSTSEG_SMALL: a full segment", HOSTSEG_SZ, hostseg_size(CB(&c4), 1, HOSTSEG_SMALL + 1));
         EXPECT("a record larger than HOSTSEG_SZ: a segment that holds it", 1, hostseg_size(CB(&c4), 0, HOSTSEG_SZ + 64) >= HOSTSEG_SZ + 64 + 16);
         P(nvnCommandBufferAddCommandMemory)(&c4, NULL, 0, 512);
         uint8_t *small = CB(&c4)->cur;
-        EXPECT("the grant lends HOSTSEG_SMALL bytes", HOSTSEG_SMALL, CB(&c4)->end - small);
+        EXPECT("the grant lends a room of HOSTSEG_SMALL bytes", HOSTSEG_SMALL, CB(&c4)->end - small);
         P(nvnCommandBufferBeginRecording)(&c4);
         EXPECT("empty pool, 512 bytes, inside a recording: a full segment", HOSTSEG_SZ, hostseg_size(CB(&c4), 1, 512));
-        static uint8_t dst[8192] __attribute__((aligned(4096))), d1[32], d2[HOSTSEG_SMALL + 256];
-        memset(dst, 0, sizeof dst); memset(d1, 0x35, sizeof d1); memset(d2, 0x6A, sizeof d2);
+        static uint8_t dst[8192] __attribute__((aligned(4096))), d1[32], d2[HOSTSEG_SMALL + 256], d3[48];
+        memset(dst, 0, sizeof dst); memset(d1, 0x35, sizeof d1); memset(d2, 0x6A, sizeof d2); memset(d3, 0x17, sizeof d3);
         NVNmemoryPoolBuilder db; NVNmemoryPool dp; P(nvnMemoryPoolBuilderSetDefaults)(&db); P(nvnMemoryPoolBuilderSetStorage)(&db, dst, sizeof dst); P(nvnMemoryPoolInitialize)(&dp, &db);
         P(nvnCommandBufferUpdateUniformBuffer)(&c4, (uintptr_t)dst, sizeof dst, 0, sizeof d1, d1);
         P(nvnCommandBufferUpdateUniformBuffer)(&c4, (uintptr_t)dst, sizeof dst, 64, sizeof d2, d2);
         NVNcommandHandle h4 = P(nvnCommandBufferEndRecording)(&c4);
         op_hdr h0, h1; memcpy(&h0, small, sizeof h0); memcpy(&h1, small + h0.size, sizeof h1);
-        EXPECT("the handle is the small segment's start", (uintptr_t)small, h4);
+        EXPECT("the handle is the room's start", (uintptr_t)small, h4);
         EXPECT("the record that does not fit follows a JUMP", OP_JUMP, h1.op);
-        P(nvnQueueSubmitCommands)(&q, 1, &h4); P(nvnQueueFinish)(&q);
+        P(nvnCommandBufferAddCommandMemory)(&c5, NULL, 0, 512);
+        EXPECT("the next grant does not land on that JUMP", 1, CB(&c5)->cur >= small + HOSTSEG_SMALL || CB(&c5)->cur + HOSTSEG_SMALL <= small);
+        P(nvnCommandBufferBeginRecording)(&c5);
+        P(nvnCommandBufferUpdateUniformBuffer)(&c5, (uintptr_t)dst, sizeof dst, 64 + sizeof d2, sizeof d3, d3);
+        NVNcommandHandle h5 = P(nvnCommandBufferEndRecording)(&c5);
+        uint8_t *after = CB(&c5)->cur;
+        EXPECT("a list that ended in its room keeps no bytes after its END", 0, CB(&c5)->end - after);
+        P(nvnCommandBufferInitialize)(&c5, &dev);   // as Odyssey: initialized again before the next list
+        P(nvnCommandBufferAddCommandMemory)(&c5, NULL, 0, 512);
+        EXPECT("the next grant starts at that END", (uintptr_t)align8(after), (uintptr_t)CB(&c5)->cur);
+        NVNcommandHandle hh[2] = {h4, h5};
+        P(nvnQueueSubmitCommands)(&q, 2, hh); P(nvnQueueFinish)(&q);
         EXPECT("the first record replays", 0, memcmp(dst, d1, sizeof d1));
         EXPECT("the record past the JUMP replays", 0, memcmp(dst + 64, d2, sizeof d2));
+        EXPECT("the second list replays", 0, memcmp(dst + 64 + sizeof d2, d3, sizeof d3));
         P(nvnCommandBufferBeginRecording)(&c4);
         uint8_t *big = cmd_alloc(CB(&c4), HOSTSEG_SZ + 64);
         EXPECT("a record larger than HOSTSEG_SZ fits its segment with OP_RESERVE after it", 1, CB(&c4)->end - big >= HOSTSEG_SZ + 64 + OP_RESERVE);
         P(nvnCommandBufferEndRecording)(&c4);
-        pthread_mutex_lock(&g_hostseg_mu); int si = -1; for (int i = 0; i < g_nhostseg; i++) if (g_hostseg[i].mem == small) si = i; if (si >= 0) g_hostseg[si].busy = 0; pthread_mutex_unlock(&g_hostseg_mu);
-        P(nvnCommandBufferAddCommandMemory)(&c5, NULL, 0, 0);
-        EXPECT("a free small segment is not taken for a full one", 1, si >= 0 && CB(&c5)->cur != small && CB(&c5)->end - CB(&c5)->cur == HOSTSEG_SZ);
-        P(nvnCommandBufferAddCommandMemory)(&c5, NULL, 0, 512);
-        EXPECT("but is taken again for a small one", 1, CB(&c5)->cur == small);
         uint64_t sum = 0; for (int i = 0; i < g_nhostseg; i++) sum += g_hostseg[i].n;
-        EXPECT("the cap counts every segment's bytes", sum, g_hostseg_bytes);
+        EXPECT("the cap counts every segment's and chunk's bytes", sum + (uint64_t)g_cmdarena_chunks * HOSTSEG_SZ, g_hostseg_bytes);
+        EXPECT("two chunks for the rooms (the open room keeps its lane, the next grant takes another)", 2, g_cmdarena_chunks);
         P(nvnCommandBufferFinalize)(&c4); P(nvnCommandBufferFinalize)(&c5); P(nvnMemoryPoolFinalize)(&dp);
+    }
+    // PEANUTS end
+    // 5e. A memory callback that calls a null function, as nn::gfx's dispatcher calls the handler a game never set on a command buffer sized for hardware commands (Super
+    //     Smash Bros. Ultimate's 256-byte texture uploads): the call comes back (cmd_cb_fault), the callback is not called again, the record that did not fit goes to a
+    //     host segment, and both records replay
+    {
+        static uint8_t cm[256] __attribute__((aligned(256))), dst[4096] __attribute__((aligned(4096))), d1[64], d2[200];
+        memset(dst, 0, sizeof dst); memset(d1, 0x21, sizeof d1); memset(d2, 0x5C, sizeof d2);
+        NVNmemoryPoolBuilder mb, db; NVNmemoryPool mp, dp;
+        P(nvnMemoryPoolBuilderSetDefaults)(&mb); P(nvnMemoryPoolBuilderSetStorage)(&mb, cm, sizeof cm); P(nvnMemoryPoolInitialize)(&mp, &mb);
+        P(nvnMemoryPoolBuilderSetDefaults)(&db); P(nvnMemoryPoolBuilderSetStorage)(&db, dst, sizeof dst); P(nvnMemoryPoolInitialize)(&dp, &db);
+        NVNcommandBuffer c6; P(nvnCommandBufferInitialize)(&c6, &dev);
+        P(nvnCommandBufferSetMemoryCallback)(&c6, gfx_dispatch); P(nvnCommandBufferSetMemoryCallbackData)(&c6, &g_gfx_cmdbuf);
+        P(nvnCommandBufferAddCommandMemory)(&c6, &mp, 0, sizeof cm);
+        P(nvnCommandBufferBeginRecording)(&c6);
+        P(nvnCommandBufferUpdateUniformBuffer)(&c6, (uintptr_t)dst, sizeof dst, 0, sizeof d1, d1);     // 88 bytes: fits the 256
+        P(nvnCommandBufferUpdateUniformBuffer)(&c6, (uintptr_t)dst, sizeof dst, 256, sizeof d2, d2);   // 224 more: does not
+        NVNcommandHandle h6 = P(nvnCommandBufferEndRecording)(&c6);
+        EXPECT("null handler: the callback was called once", 1, g_gfx_calls);
+        EXPECT("null handler: its call to 0 came back", 1, g_gfx_back);
+        EXPECT("null handler: the handle is the game's memory", (uintptr_t)cm, h6);
+        EXPECT("null handler: the list went on outside the game's 256 bytes", 1, CB(&c6)->cur < cm || CB(&c6)->cur > cm + sizeof cm);
+        P(nvnQueueSubmitCommands)(&q, 1, &h6); P(nvnQueueFinish)(&q);
+        EXPECT("null handler: the first record replays", 0, memcmp(dst, d1, sizeof d1));
+        EXPECT("null handler: the record in the host segment replays", 0, memcmp(dst + 256, d2, sizeof d2));
+        P(nvnCommandBufferFinalize)(&c6); P(nvnMemoryPoolFinalize)(&mp); P(nvnMemoryPoolFinalize)(&dp);
     }
 
     // 5b. Sync must hold the CPU back: first queue 24 copies of 64 MiB to keep the GPU busy, with the last one copying src to dst;
@@ -624,7 +672,7 @@ int main(void) {
 
     // 6. Sync / window / present
     NVNsync s1, s2; P(nvnSyncInitialize)(&s1, &dev); P(nvnSyncInitialize)(&s2, &dev);
-    EXPECT("wait on an unfenced sync = timeout (2)", 2, P(nvnSyncWait)(&s1, 0));
+    EXPECT("wait on an unfenced sync = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));   // PEANUTS(upstream-candidate)
     P(nvnQueueFenceSync)(&q, &s1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
     EXPECT("wait after fence = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));
     NVNtexture sc[2]; NVNtextureBuilder tb; P(nvnTextureBuilderSetDevice)(&tb, &dev); P(nvnTextureBuilderSetDefaults)(&tb);
@@ -776,12 +824,11 @@ int main(void) {
         #define GPU_READ_EQ_E(k, name) do { P(nvnCommandBufferBeginRecording)(&cb); P(nvnCommandBufferSetCopyRowStride)(&cb, 0); \
             P(nvnCommandBufferCopyTextureToBuffer)(&cb, &te, NULL, &all, (NVNbufferAddress)outb, 0); NVNcommandHandle hh = P(nvnCommandBufferEndRecording)(&cb); \
             P(nvnQueueSubmitCommands)(&q, 1, &hh); P(nvnQueueFinish)(&q); FILLPAT(k); EXPECT(name, 0, memcmp(outb, lin, sizeof lin)); } while (0)
-        uint64_t up0, re0, es0, up, re; mtl_pkg_stats(&up0, &re0); es0 = mtl_pkg_edge_skips();
+        uint64_t up0, re0, up, re; mtl_pkg_stats(&up0, &re0);
         GPU_READ_EQ_E(5, "texture sharing its host page: first upload = version 5");
         for (int i = 0; i < 3; i++) { eb_[0x10800 + i] ^= 0x5a; GPU_READ_EQ_E(5, "a write beside the texture: still version 5"); }
         mtl_pkg_stats(&up, &re);
         EXPECT("writes beside the texture: no re-upload", 0, re - re0);
-        EXPECT("writes beside the texture: found clean three times", 3, mtl_pkg_edge_skips() - es0);
         FILLPAT(6); nvn_swizzle(&dd, 0, 0, lin, 64, store);
         GPU_READ_EQ_E(6, "a write into the texture's own bytes in that page: version 6");
         mtl_pkg_stats(&up, &re); EXPECT("a write into the texture: re-upload +1", 1, re - re0);

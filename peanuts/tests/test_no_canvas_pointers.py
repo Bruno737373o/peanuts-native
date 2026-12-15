@@ -17,16 +17,16 @@ def ours():
             yield from sorted(java.rglob('*.java'))
     yield from sorted((APP / 'peanuts/res').rglob('*.xml'))
     yield from sorted((APP / 'jvmtest/java/dev/peanuts').rglob('*.java'))
-    for d in ('scripts', 'tests', 'docs'):
+    for d in ('scripts', 'tests'):
         yield from sorted(p for p in (REPO / 'peanuts' / d).rglob('*') if p.suffix in ('.py', '.md', '.sh'))
-    yield REPO / 'PEANUTS.md'
-    yield REPO / 'peanuts/UPSTREAM-EDITS.md'
+    yield from sorted((REPO / 'peanuts-docs').rglob('*.md'))
+    yield from (REPO / n for n in ('PEANUTS.md', 'AGENTS.md', 'CONTRIBUTING.md'))
 
 
 class Pointers(unittest.TestCase):
     def test_files_are_found(self):
         names = {p.name for p in ours()}
-        for n in ('SettingsPage.java', 'SettingsSections.java', 'AboutPage.java', 'PEANUTS.md', 'UPSTREAM-EDITS.md'):
+        for n in ('SettingsPage.java', 'SettingsSections.java', 'AboutPage.java', 'PEANUTS.md'):
             self.assertIn(n, names)
 
     def test_no_pointer_to_the_design_canvas(self):

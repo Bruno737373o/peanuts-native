@@ -2,7 +2,6 @@
 (the decision and the tool's calls, ShaderUpgradeJvmTest on the JVM), ShaderUpgradeUi.java (before a game starts), PackService MSG_UPGRADE (the packer's
 process runs dm/gfx/tools/vk_android_upgrade.py) and the unchecked marker a dropped full check leaves (CheckDue, critique B1). Android is needed to run the
 wiring, so these tests read it; the APK's tools.zip must carry the tool. No game files. The JVM part is skipped without a JDK."""
-import fnmatch
 import re
 import shutil
 import subprocess
@@ -92,8 +91,10 @@ class Decision(unittest.TestCase):
 class Wiring(unittest.TestCase):
     def test_launch_upgrades_before_its_shader_check(self):
         s = read(MAIN)
-        launch = s[s.index('    void launch(Game card) {'):s.index('    private void launchShaders(')]
-        self.assertRegex(launch, r'if \(dev\.peanuts\.build\.ShaderUpgradeUi\.before\(this, g\.titleId, new File\(g\.packDir\), shaderInputs\(g\.titleId\), true, \(\) -> launchShaders\(g, gd, dump, pickPack\)\)\) return;\s*launchShaders\(g, gd, dump, pickPack\);')
+        launch = s[s.index('    void launch(Game card) {'):s.index('    private void launchModShaders(')]
+        self.assertRegex(launch, r'if \(dev\.peanuts\.build\.ShaderUpgradeUi\.before\(this, g\.titleId, new File\(g\.packDir\), shaderInputs\(g\.titleId\), true, \(\) -> launchModShaders\(g, gd, dump, pickPack\)\)\) return;\s*launchModShaders\(g, gd, dump, pickPack\);')
+        # then the mods' own shaders (dev.peanuts.build.ModShadersUi), and only then launch's shader check
+        self.assertRegex(method(s, '    private void launchModShaders('), r'if \(dev\.peanuts\.build\.ModShadersUi\.before\(this, g\.titleId, new File\(g\.packDir\), dev\.peanuts\.build\.NspDirect\.gameHome\(gd\), true, \(\) -> launchShaders\(g, gd, dump, pickPack\)\)\) return;[^\n]*\s*launchShaders\(g, gd, dump, pickPack\);')
         self.assertIn('return p == null ? null : p.shaderInputs;', method(s, '    private static String shaderInputs(String titleId) {'))
         rest = method(s, '    private void launchShaders(')
         self.assertLess(rest.index('isFinishing()'), rest.index('Pack.libraryProblem('))   # the old path unchanged after it
@@ -123,23 +124,38 @@ class Wiring(unittest.TestCase):
         p = read(PACK)
         up = method(p, '    private void upgrade(Message m) {')
         self.assertIn('worker != null ? "a build or a full check runs"', up)
-        self.assertIn('!upgrading.compareAndSet(false, true)', up)
-        self.assertRegex(up, r'\} finally \{\s*upgrading\.set\(false\);')
+        self.assertIn('shortTool != null', up)
+        self.assertIn('shortTool = "shader upgrade";', up)
+        self.assertIn('upgradedPack = c == dev.peanuts.build.ShaderUpgrade.UPGRADED ? pack : null;', up)
+        self.assertIn('finishShortTool();', up)
         # a job's or a check's start during it waits (a job) or is left for later (a check), before any worker starts
         start = p[p.index('    @Override public int onStartCommand('):p.index('    @Override public void onTimeout(')]
-        self.assertLess(start.index('if (upgrading.get()) {'), start.index('worker = new Thread(() -> checkKept(cj), "nxpack-check");'))
-        self.assertLess(start.index('if (upgrading.get()) {'), start.index('worker = new Thread(this::work, "nxpack-job");'))
-        self.assertIn('afterUpgrade.add(() -> {', start)
-        self.assertIn('private static final List<Runnable> afterUpgrade = new CopyOnWriteArrayList<>();', p)   # every start that waited (review m6)
-        self.assertRegex(up, r'List<Runnable> next = new ArrayList<>\(afterUpgrade\);\s*afterUpgrade\.clear\(\);\s*for \(Runnable n : next\) n\.run\(\);')
+        self.assertLess(start.index('if (shortTool != null) {'), start.index('worker = new Thread(() -> checkKept(cj), "nxpack-check");'))
+        self.assertLess(start.index('if (shortTool != null) {'), start.index('worker = new Thread(this::work, "nxpack-job");'))
+        self.assertIn('afterShortTool.put(jf, () -> {', start)
+        self.assertIn('private static final Map<File, java.util.function.BooleanSupplier> afterShortTool = new LinkedHashMap<>();', p)   # keep every distinct waiting job
+        done = method(p, '    private static void finishShortTool() {')
+        self.assertIn('startWaitingBuild();', done)
+        self.assertIn('if (afterShortTool.remove(file).getAsBoolean()) return true;', p)
+        self.assertIn('if (startWaitingBuild()) return;', method(p, '    private void finished(Thread w)'))
+        pause = start[start.index('if (ACTION_PAUSE.equals(action))'):start.index('String path = intent')]
+        self.assertIn('afterShortTool.remove(job.file)', pause)
+        self.assertIn('job.state("paused", "user", null);', pause)
         # re-checked when it runs (review m9): a job with only the shaders left, which the upgrade made, is done instead of translating them
-        held = start[start.index('afterUpgrade.add(() -> {'):]
-        self.assertLess(held.index('Pack.libraryProblem(w.pack(), w.titleId()) == null && w.doneByUpgrade()'), held.index('startForegroundService(again)'))
+        held = start[start.index('afterShortTool.put(jf, () -> {'):]
+        self.assertLess(held.index('upgradedPack != null && GameList.samePath(w.pack().getPath(), upgradedPack)'), held.index('w.doneByUpgrade()'))
+        self.assertLess(held.index('Pack.libraryProblem(w.pack(), w.titleId()) == null && w.doneByUpgrade()'), held.index('onStartCommand(again, flags, startId)'))
+
+    def test_timeout_pauses_all_deferred_jobs(self):
+        timeout = method(read(PACK), '    @Override public void onTimeout(int startId, int fgsType) {')
+        self.assertIn('for (File file : afterShortTool.keySet())', timeout)
+        self.assertIn('waiting.state("paused", "timeout", null);', timeout)
+        self.assertLess(timeout.index('waiting.save();'), timeout.index('afterShortTool.clear();'))
 
     def test_the_build_settings_that_make_its_bytes(self):
         up = method(read(PACK), '    private void upgrade(Message m) {')
-        self.assertIn('PackEngine.setenv("DMSH_VK_ZSTD_LEVEL", "6");', up)   # as the shaders step: the result must be a full build's byte for byte
-        self.assertRegex(read(PACK), r'PackEngine\.setenv\("DMSH_VK_ZSTD_LEVEL", "6"\);   // PEANUTS: the library')
+        self.assertIn('PackEngine.setenv("DMSH_VK_ZSTD_LEVEL", "3");', up)   # as the shaders step: the result must be a full build's byte for byte
+        self.assertRegex(read(PACK), r'PackEngine\.setenv\("DMSH_VK_ZSTD_LEVEL", "3"\);   // PEANUTS: the library')
         self.assertIn('BuildConfig.NX_DMSH_VK_CHAIN, BuildConfig.NX_DMSH_VK_ABI', up)
         self.assertIn('PackEngine.setenv("DM_VK_UPGRADE_VALIDATE", "1");', up)   # review m1: spirv-val on the rewritten modules, the APK's SPIRV-Tools by ctypes
         self.assertIn('PackEngine.setenv("SPIRV_VAL", "libSPIRV-Tools-shared.so");', up)

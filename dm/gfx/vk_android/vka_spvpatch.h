@@ -3,7 +3,9 @@
 #include <stddef.h>
 #include <stdint.h>
 // The vertex module w (nw words) with the vec4 float Input variables at the locations of umask retyped as uvec4 and those of smask as ivec4, every load of them bit-cast back
-// to float: the shader then sees the integer register bits Maxwell's fetch gives an integer format. A malloc'd copy (*out_nw words), or NULL with the reason in err
+// to float: the shader then sees the integer register bits Maxwell's fetch gives an integer format. A malloc'd copy (*out_nw words), or NULL with the reason in err.
+// PEANUTS: bit VKA_VIN_CVT + n of either mask: location n (also in the low bits) is converted to float instead (an integer read as float, fetched as integers)
+#define VKA_VIN_CVT 16
 uint32_t *vka_spv_vin_retype(const uint32_t *w, size_t nw, uint32_t umask, uint32_t smask, size_t *out_nw, char *err, size_t errn);
 // Subgroup operations and built-ins rewritten as subgroups of one invocation, for a stage the device runs none in (vka_spvpatch.c). A malloc'd copy (*out_nw words,
 // *changed = 1), NULL with err empty when the module has none, NULL with the reason in err when it cannot be rewritten
@@ -22,6 +24,10 @@ uint32_t *vka_spv_spec_freeze(const uint32_t *w, size_t nw, uint32_t spec_id, ui
 // The module's float storage images of unknown format at set 0 bindings base + n (n in umask / smask) as images of uint / int sampled type, each read and written texel
 // bit-cast, for integer textures bound to them (a formatted surface access moves register bits the texture's format reads): malloc'd (*out_nw words), NULL with the reason in err
 uint32_t *vka_spv_img_retype(const uint32_t *w, size_t nw, uint32_t base, uint64_t umask, uint64_t smask, size_t *out_nw, char *err, size_t errn);
+// PEANUTS: the module's integer storage images at set 0 bindings base + n (n in fmask) as float images of unknown format, for float textures bound to them: each read gives the
+// shader the bits a Switch surface access does (raw R32G32 on RGBA16F, h4mask, or R32 on RG16F, h2mask: the texel's halves packed; else the floats bit-cast), writes the
+// other way: malloc'd (*out_nw words), NULL with the reason in err (vka_spvpatch.c)
+uint32_t *vka_spv_img_floatize(const uint32_t *w, size_t nw, uint32_t base, uint64_t fmask, uint64_t h4mask, uint64_t h2mask, size_t *out_nw, char *err, size_t errn);
 // An instanced variant of a vertex or pixel shader: reads of the uniform block at `binding` moved by a per-instance offset (a uint vertex input at `loc`, passed flat to
 // the pixel shader), malloc'd (*out_nw words), NULL with the reason in err (vka_spvpatch.c)
 uint32_t *vka_spv_instance(const uint32_t *w, size_t nw, uint32_t binding, uint32_t loc, size_t *out_nw, char *err, size_t errn);
@@ -51,7 +57,8 @@ uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t
 // loads entry k's handle from the buffer and takes its texture ID's element of the pool's sampled images (set pool_set, binding pool_binding, IDs clamped to max_id).
 // A malloc'd copy (*out_nw words; *sites the element loads rewritten); NULL with err empty when the module reads none of the arrays, NULL with the reason in err when it
 // cannot be rewritten
-typedef struct { uint32_t binding, ubo_binding, off; } vka_tabpool;
+// sampler_binding: 0 keeps the fixed sampler; otherwise read each handle's sampler ID through this binding of pool_set.
+typedef struct { uint32_t binding, ubo_binding, off, sampler_binding; } vka_tabpool;
 uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t, int nt, uint32_t pool_set, uint32_t pool_binding, uint32_t max_id, size_t *out_nw, int *sites, char *err, size_t errn);
 // PEANUTS end
 
@@ -62,4 +69,20 @@ uint32_t *vka_spv_precise_depth(const uint32_t *words, size_t count, size_t *out
 // every source lane in its quad) made quad swaps and broadcasts, which keep helper invocations (vka_spvpatch.c vka_spv_quad_shfl). A malloc'd copy (*out_nw words; *sites
 // the calls replaced); NULL with err empty when there is none, NULL with the reason in err when it cannot be rewritten
 uint32_t *vka_spv_quad_shfl(const uint32_t *w, size_t nw, size_t *out_nw, int *sites, char *err, size_t errn);
+// Compute shaders with NOSLOT 32-element storage image arrays (cp_i*_cb0_40000000_) whose index loads a handle from a constant byte offset of a UBO_PTR buffer:
+// each distinct (array binding, UBO slot, byte offset) becomes a scalar storage image variable at a dedicated Set 0 binding (vka_spvpatch.c vka_spv_cs_img_ubo).
+typedef struct {
+    uint32_t binding;     // Set 0 binding of the scalar storage image variable
+    uint32_t orig_bind;   // Set 0 binding of the replaced NOSLOT storage image array
+    int16_t ubo_reg;      // UBO slot (from UBO_PTR binding's reg)
+    uint16_t ubo_off;     // byte offset into that UBO
+    uint8_t writes;       // 1 when the loaded image is passed to OpImageWrite or OpImageTexelPointer
+} vka_csimg_site;
+uint32_t *vka_spv_cs_img_ubo(const uint32_t *w, size_t nw,
+                             const uint32_t *ubo_ptr_binds, const int16_t *ubo_ptr_regs, int n_uboptr,
+                             uint32_t c0_binding,
+                             const uint32_t *noslot_binds, int n_noslot,
+                             uint64_t used_bind_mask,
+                             vka_csimg_site *sites, int max_sites, int *nsites,
+                             size_t *out_nw, char *err, size_t errn);
 // PEANUTS end
