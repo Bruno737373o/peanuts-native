@@ -166,16 +166,13 @@ jobs:
           chmod +x android/ondevice/build.sh peanuts/scripts/ondevice-stage.sh dm/peanuts/pack_worker/build.sh
           zsh peanuts/scripts/ondevice-stage.sh /tmp/pn-work all
 
-      - name: Build Peanuts-Native Sonic Origins APK
+      - name: Build Peanuts-Native Sonic Origins APK (com libnximport.so)
         run: |
           echo "sdk.dir=$ANDROID_HOME" > android/app/local.properties
-          echo "ndk.dir=$ANDROID_NDK_HOME" >> android/app/local.properties
+          echo "ndk.dir=$ANDROID_HOME/ndk/28.2.13676358" >> android/app/local.properties
           cd android/app
           chmod +x gradlew
-          EXTRA_FLAGS="-PnxGames=01009FB016286000 -PnxApp=origins -PnxLabel=SonicOriginsPeanuts -PnxVersionCode=${{ github.run_number }}"
-          if [ "${{ inputs.generic_host }}" = "true" ]; then
-            EXTRA_FLAGS="$EXTRA_FLAGS -PnxGenericHost=true"
-          fi
+          EXTRA_FLAGS="-PnxGames=01009FB016286000 -PnxApp=peanuts -PnxAppId=origins -PnxLabel=SonicOriginsPeanuts -PnxVersionCode=${{ github.run_number }} -PnxGenericHost=${{ inputs.generic_host }}"
           if [ "${{ inputs.pack_engine }}" = "native" ]; then
             EXTRA_FLAGS="$EXTRA_FLAGS -PnxPackStage=/tmp/pn-work/stage"
           else
