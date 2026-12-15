@@ -17,7 +17,7 @@ on:
         default: false
         type: boolean
       fetch_build_ids:
-        description: "Baixar NSPs do Drive para extrair os Build IDs reais de v393216 (recomendado)"
+        description: "Baixar NSPs do Drive para extrair Build IDs e gerar shader_map.tsv de v393216 (obrigatório p/ Build on-device)"
         required: true
         default: true
         type: boolean
@@ -59,11 +59,11 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
-      - name: Extract real Build IDs from Drive NSPs via nximport_cli
+      - name: Extract real Build IDs & shader tables from Drive NSPs
         if: ${{ inputs.fetch_build_ids }}
         run: |
-          python3 -m pip install -q gdown
-          mkdir -p .work/game_dump .work/extracted
+          python3 -m pip install -q gdown lz4
+          mkdir -p .work/game_dump .work/extracted dm/games/01009FB016286000
           gdown "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys
           gdown "1TMK0Hgds-VBdYNqnRZXPBdp43FM3spI8" -O .work/game_dump/base.nsp
           gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp"
@@ -76,7 +76,6 @@ jobs:
             ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp"
 
           .work/nximport/nximport_cli verify .work/game.nup > .work/nup_list.txt
-          cat .work/nup_list.txt | grep -E "exefs/(main|subsdk0|sdk)" || true
 
           python3 - << 'EOF'
           import os, subprocess
@@ -115,6 +114,17 @@ jobs:
               env.write(f"SUBSDK0_ID={subsdk0_id}\n")
               env.write(f"SDK_ID={sdk_id}\n")
           EOF
+
+          # Gera shader_map.tsv, shader_facts.tsv, shader_pairs.tsv e pso_pairs.tsv para o perfil 01009FB016286000
+          DM_GAME=01009FB016286000 python3 dm/gfx/tools/shader_split.py \
+            .work/game.nup:update/393216/romfs \
+            .work/game.nup:update/393216/exefs/main \
+            .work/split_pkg \
+            dm/games/01009FB016286000/shader_map.tsv \
+            dm/games/01009FB016286000/shader_facts.tsv \
+            dm/games/01009FB016286000/shader_pairs.tsv \
+            dm/games/01009FB016286000/pso_pairs.tsv
+          ls -lh dm/games/01009FB016286000/shader_*.tsv dm/games/01009FB016286000/pso_pairs.tsv
 
       - name: Add Sonic Origins Plus (01009FB016286000) profile
         run: |
@@ -183,7 +193,7 @@ jobs:
 
       - name: Cleanup dumps and keys
         if: always()
-        run: rm -rf .work/game_dump .work/prod.keys .work/extracted .work/game.nup .work/nup_list.txt
+        run: rm -rf .work/game_dump .work/prod.keys .work/extracted .work/game.nup .work/nup_list.txt .work/split_pkg
 
       - name: Build on-device packer stage (Peanuts Linux wrapper)
         if: ${{ inputs.pack_engine == 'native' }}
