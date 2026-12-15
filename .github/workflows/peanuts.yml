@@ -17,9 +17,9 @@ on:
         default: false
         type: boolean
       fetch_build_ids:
-        description: "Baixar NSPs do Drive só para extrair os Build IDs reais de v393216 (opcional)"
+        description: "Baixar NSPs do Drive para extrair os Build IDs reais de v393216 (recomendado)"
         required: true
-        default: false
+        default: true
         type: boolean
 
 jobs:
@@ -59,37 +59,62 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
-      - name: Optional - Extract real Build IDs from Drive NSPs via nximport
+      - name: Extract real Build IDs from Drive NSPs via nximport_cli
         if: ${{ inputs.fetch_build_ids }}
         run: |
           python3 -m pip install -q gdown
           mkdir -p .work/game_dump .work/extracted
-          gdown "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys || true
-          gdown "1TMK0Hgds-VBdYNqnRZXPBdp43FM3spI8" -O .work/game_dump/base.nsp || true
-          gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp" || true
-          if [ -s .work/prod.keys ] && [ -s .work/game_dump/base.nsp ]; then
-            cmake -S dm/peanuts/import -B .work/nximport -DCMAKE_BUILD_TYPE=Release
-            cmake --build .work/nximport -j 4
-            .work/nximport/nximport_cli --keys .work/prod.keys --out .work/extracted .work/game_dump/base.nsp ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp" || true
-            python3 - << 'EOF'
-          import os
+          gdown "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys
+          gdown "1TMK0Hgds-VBdYNqnRZXPBdp43FM3spI8" -O .work/game_dump/base.nsp
+          gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp"
+
+          cmake -S dm/peanuts/import -B .work/nximport -DCMAKE_BUILD_TYPE=Release
+          cmake --build .work/nximport -j 4
+
+          .work/nximport/nximport_cli --keys .work/prod.keys nup .work/game.nup 01009FB016286000 \
+            .work/game_dump/base.nsp \
+            ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp"
+
+          .work/nximport/nximport_cli verify .work/game.nup > .work/nup_list.txt
+          cat .work/nup_list.txt | grep -E "exefs/(main|subsdk0|sdk)" || true
+
+          python3 - << 'EOF'
+          import os, subprocess
           from pathlib import Path
-          def bid(path):
-              p = Path(path)
-              if not p.is_file():
-                  return "0" * 32
-              data = p.read_bytes()
-              if len(data) >= 0x50 and data[:4] == b"NSO0":
-                  return data[0x40:0x50].hex()
-              return "0" * 32
-          exefs = next(Path(".work/extracted").rglob("exefs"), None)
-          if exefs:
-              with open(os.environ["GITHUB_ENV"], "a") as env:
-                  env.write(f"MAIN_ID={bid(exefs / 'main')}\n")
-                  env.write(f"SUBSDK0_ID={bid(exefs / 'subsdk0')}\n")
-                  env.write(f"SDK_ID={bid(exefs / 'sdk')}\n")
+
+          entries = Path(".work/nup_list.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+          def find_entry(suffix):
+              for line in entries:
+                  for tok in line.split():
+                      if tok.endswith(suffix) and "393216" in tok:
+                          return tok
+              for line in entries:
+                  for tok in line.split():
+                      if tok.endswith(suffix):
+                          return tok
+              return None
+
+          def extract_bid(name):
+              entry = find_entry(f"exefs/{name}")
+              if not entry:
+                  raise RuntimeError(f"Entrada exefs/{name} não encontrada no .nup")
+              out_file = Path(f".work/extracted/{name}")
+              subprocess.run([".work/nximport/nximport_cli", "cat", ".work/game.nup", entry, str(out_file)], check=True)
+              data = out_file.read_bytes()
+              if len(data) < 0x50 or data[:4] != b"NSO0":
+                  raise RuntimeError(f"{name} não é um NSO0 válido")
+              return data[0x40:0x50].hex()
+
+          main_id = extract_bid("main")
+          subsdk0_id = extract_bid("subsdk0")
+          sdk_id = extract_bid("sdk")
+          print(f"Build IDs extraídos (v393216): main={main_id} subsdk0={subsdk0_id} sdk={sdk_id}")
+
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"MAIN_ID={main_id}\n")
+              env.write(f"SUBSDK0_ID={subsdk0_id}\n")
+              env.write(f"SDK_ID={sdk_id}\n")
           EOF
-          fi
 
       - name: Add Sonic Origins Plus (01009FB016286000) profile
         run: |
@@ -151,14 +176,14 @@ jobs:
           (game_dir / "game.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
           (game_dir / "README.md").write_text("# Sonic Origins (`01009FB016286000`)\n\nPerfil provisório para Sonic Origins / Sonic Origins Plus.\n", encoding="utf-8", newline="\n")
           (game_dir / "smoke.tsv").write_text("# Smoke check\nboot\t60\n", encoding="utf-8", newline="\n")
-          print(f"[OK] Perfil 01009FB016286000 criado (main={main_id}).")
+          print(f"[OK] Perfil 01009FB016286000 criado: main={main_id} subsdk0={subsdk0_id} sdk={sdk_id}")
           EOF
           sh peanuts/scripts/check-profiles.sh 01009FB016286000
           python3 dm/games/game.py header 01009FB016286000 /tmp/test_profile.h
 
       - name: Cleanup dumps and keys
         if: always()
-        run: rm -rf .work/game_dump .work/prod.keys .work/extracted
+        run: rm -rf .work/game_dump .work/prod.keys .work/extracted .work/game.nup .work/nup_list.txt
 
       - name: Build on-device packer stage (Peanuts Linux wrapper)
         if: ${{ inputs.pack_engine == 'native' }}
