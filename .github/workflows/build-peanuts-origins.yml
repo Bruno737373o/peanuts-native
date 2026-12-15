@@ -1,0 +1,111 @@
+name: Build Peanuts Native (Sonic Origins Plus)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pack_engine:
+        description: "Engine de empacotamento on-device ('native' = completo com CPython/xlate/SPIRV-Tools; 'fake' = build rápido só de teste)"
+        required: true
+        default: "native"
+        type: choice
+        options:
+          - native
+          - fake
+      generic_host:
+        description: "Usar host genérico (-PnxGenericHost=true) em vez de compilar host exclusivo"
+        required: true
+        default: false
+        type: boolean
+      main_build_id:
+        description: "Build ID de main (32 hex, opcional; deixe zerado para usar Try anyway no app)"
+        required: false
+        default: "00000000000000000000000000000000"
+      subsdk0_build_id:
+        description: "Build ID de subsdk0 (32 hex, opcional)"
+        required: false
+        default: "00000000000000000000000000000000"
+      sdk_build_id:
+        description: "Build ID de sdk (32 hex, opcional)"
+        required: false
+        default: "00000000000000000000000000000000"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout peanuts-native
+        uses: actions/checkout@v4
+
+      - name: Install system build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh cmake ninja-build patchelf pkg-config zip unzip
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Setup .NET 10 SDK (para dmsh_xlate on-device)
+        if: ${{ inputs.pack_engine == 'native' }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Android SDK & NDK 28.2.13676358
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358"
+
+      - name: Add Sonic Origins Plus (01009FB016286000) profile
+        run: |
+          python3 port_origins_to_peanuts.py --repo . \
+            --main-id "${{ inputs.main_build_id }}" \
+            --subsdk0-id "${{ inputs.subsdk0_build_id }}" \
+            --sdk-id "${{ inputs.sdk_build_id }}"
+          sh peanuts/scripts/check-profiles.sh 01009FB016286000
+          python3 dm/games/game.py header 01009FB016286000 /tmp/test_profile.h
+
+      - name: Build on-device packer stage (native)
+        if: ${{ inputs.pack_engine == 'native' }}
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          chmod +x android/ondevice/build.sh
+          zsh android/ondevice/build.sh /tmp/pn-work all
+
+      - name: Build Sonic Origins Peanuts APK
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > android/app/local.properties
+          echo "ndk.dir=$ANDROID_HOME/ndk/28.2.13676358" >> android/app/local.properties
+          cd android/app
+          chmod +x gradlew
+          EXTRA_FLAGS="-PnxGames=01009FB016286000 -PnxApp=origins -PnxLabel=SonicOriginsPeanuts"
+          if [ "${{ inputs.generic_host }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS -PnxGenericHost=true"
+          fi
+          if [ "${{ inputs.pack_engine }}" = "native" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS -PnxPackStage=/tmp/pn-work/stage"
+          else
+            EXTRA_FLAGS="$EXTRA_FLAGS -PnxPackEngine=fake"
+          fi
+          ./gradlew assembleDebug $EXTRA_FLAGS
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PeanutsNative-SonicOrigins-APK
+          path: |
+            android/app/out/*.apk
+            android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
