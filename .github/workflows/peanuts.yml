@@ -214,73 +214,6 @@ jobs:
           sh peanuts/scripts/check-profiles.sh 01009FB016286000
           python3 dm/games/game.py header 01009FB016286000 /tmp/test_profile.h
 
-      - name: "Extract CrossWorlds Build IDs & shaders (via secrets.CW_DRIVE_ID)"
-        if: ${{ inputs.include_crossworlds }}
-        env:
-          CW_DRIVE_ID: ${{ secrets.CW_DRIVE_ID }}
-          PROD_KEYS_ID: ${{ secrets.PROD_KEYS_ID }}
-        run: |
-          if [ -z "$CW_DRIVE_ID" ] || [ -z "$PROD_KEYS_ID" ]; then
-            echo "Secrets CW_DRIVE_ID / PROD_KEYS_ID não configurados; pulando extração de CrossWorlds."
-            exit 0
-          fi
-          python3 -m pip install -q gdown lz4
-          mkdir -p .work/cw_dump .work/cw_extracted dm/games/01006E001823C000
-          gdown "$PROD_KEYS_ID" -O .work/prod.keys
-          gdown "$CW_DRIVE_ID" -O .work/cw_dump/base.nsp
-
-          cmake -S dm/peanuts/import -B .work/nximport -DCMAKE_BUILD_TYPE=Release
-          cmake --build .work/nximport -j 4
-
-          .work/nximport/nximport_cli --keys .work/prod.keys nup .work/cw.nup 01006E001823C000 \
-            .work/cw_dump/base.nsp
-          .work/nximport/nximport_cli verify .work/cw.nup > .work/cw_nup_list.txt
-
-          python3 - << 'EOF'
-          import os, subprocess
-          from pathlib import Path
-
-          entries = Path(".work/cw_nup_list.txt").read_text(encoding="utf-8", errors="replace").splitlines()
-          def find_entry(suffix):
-              for line in entries:
-                  for tok in line.split():
-                      if tok.endswith(suffix):
-                          return tok
-              return None
-
-          def extract_bid(name):
-              entry = find_entry(f"exefs/{name}")
-              if not entry:
-                  raise RuntimeError(f"Entrada exefs/{name} não encontrada no .nup")
-              out_file = Path(f".work/cw_extracted/{name}")
-              subprocess.run([".work/nximport/nximport_cli", "cat", ".work/cw.nup", entry, str(out_file)], check=True)
-              data = out_file.read_bytes()
-              if len(data) < 0x50 or data[:4] != b"NSO0":
-                  raise RuntimeError(f"{name} não é um NSO0 válido")
-              return data[0x40:0x50].hex()
-
-          main_id = extract_bid("main")
-          subsdk0_id = extract_bid("subsdk0")
-          sdk_id = extract_bid("sdk")
-          print(f"Build IDs CrossWorlds (v0): main={main_id} subsdk0={subsdk0_id} sdk={sdk_id}")
-
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              env.write(f"CW_MAIN_ID={main_id}\n")
-              env.write(f"CW_SUBSDK0_ID={subsdk0_id}\n")
-              env.write(f"CW_SDK_ID={sdk_id}\n")
-          EOF
-
-          DM_GAME=01006E001823C000 python3 dm/gfx/tools/shader_split.py \
-            .work/cw.nup:base/romfs \
-            .work/cw.nup:base/exefs/main \
-            .work/cw_split \
-            dm/games/01006E001823C000/shader_map.tsv \
-            dm/games/01006E001823C000/shader_facts.tsv \
-            dm/games/01006E001823C000/shader_pairs.tsv \
-            dm/games/01006E001823C000/pso_pairs.tsv
-          ls -lh dm/games/01006E001823C000/shader_*.tsv dm/games/01006E001823C000/pso_pairs.tsv
-          rm -rf .work/cw_dump .work/cw_extracted .work/cw.nup .work/cw_nup_list.txt .work/cw_split
-
       - name: "Add Sonic Racing: CrossWorlds (01006E001823C000) provisional profile"
         if: ${{ inputs.include_crossworlds }}
         env:
@@ -296,12 +229,12 @@ jobs:
           game_dir.mkdir(parents=True, exist_ok=True)
 
           zero = "0" * 32
-          main_id = (os.environ.get("CW_MAIN_ID_IN") or os.environ.get("CW_MAIN_ID") or "").strip().lower() or zero
-          subsdk0_id = (os.environ.get("CW_SUBSDK0_ID_IN") or os.environ.get("CW_SUBSDK0_ID") or "").strip().lower() or zero
-          sdk_id = (os.environ.get("CW_SDK_ID_IN") or os.environ.get("CW_SDK_ID") or "").strip().lower() or zero
+          main_id = (os.environ.get("CW_MAIN_ID_IN") or "").strip().lower() or zero
+          subsdk0_id = (os.environ.get("CW_SUBSDK0_ID_IN") or "").strip().lower() or zero
+          sdk_id = (os.environ.get("CW_SDK_ID_IN") or "").strip().lower() or zero
 
           game_tsv = f"""# Sonic Racing: CrossWorlds (01006E001823C000, perfil provisório v0)
-          # Gerado sem links externos; informe os Build IDs do seu próprio dump no workflow_dispatch se desejar validação exata.
+          # Gerado sem links externos; atualizado automaticamente se secrets.CW_DRIVE_ID e secrets.PROD_KEYS_ID estiverem configurados.
 
           # ---- Identity ----
           title_id\t01006E001823C000
@@ -345,10 +278,93 @@ jobs:
           (game_dir / "game.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
           (game_dir / "README.md").write_text("# Sonic Racing: CrossWorlds (`01006E001823C000`)\n\nPerfil provisório para teste com dump próprio.\n", encoding="utf-8", newline="\n")
           (game_dir / "smoke.tsv").write_text("# Smoke check\nboot\t60\n", encoding="utf-8", newline="\n")
-          print(f"[OK] Perfil 01006E001823C000 criado: main={main_id} subsdk0={subsdk0_id} sdk={sdk_id}")
+          print(f"[OK] Perfil provisório 01006E001823C000 criado: main={main_id} subsdk0={subsdk0_id} sdk={sdk_id}")
           EOF
           sh peanuts/scripts/check-profiles.sh 01006E001823C000
           python3 dm/games/game.py header 01006E001823C000 /tmp/test_cw.h
+
+      - name: "Extract CrossWorlds Build IDs & shaders (via secrets.CW_DRIVE_ID)"
+        if: ${{ inputs.include_crossworlds }}
+        env:
+          CW_DRIVE_ID: ${{ secrets.CW_DRIVE_ID }}
+          PROD_KEYS_ID: ${{ secrets.PROD_KEYS_ID }}
+          CW_MAIN_ID_IN: ${{ inputs.cw_main_id }}
+          CW_SUBSDK0_ID_IN: ${{ inputs.cw_subsdk0_id }}
+          CW_SDK_ID_IN: ${{ inputs.cw_sdk_id }}
+        run: |
+          if [ -z "$CW_DRIVE_ID" ] || [ -z "$PROD_KEYS_ID" ]; then
+            echo "Secrets CW_DRIVE_ID / PROD_KEYS_ID não configurados; pulando extração de CrossWorlds."
+            exit 0
+          fi
+          python3 -m pip install -q gdown lz4
+          mkdir -p .work/cw_dump .work/cw_extracted dm/games/01006E001823C000
+          gdown "$PROD_KEYS_ID" -O .work/prod.keys
+          gdown "$CW_DRIVE_ID" -O .work/cw_dump/base.nsp
+
+          cmake -S dm/peanuts/import -B .work/nximport -DCMAKE_BUILD_TYPE=Release
+          cmake --build .work/nximport -j 4
+
+          .work/nximport/nximport_cli --keys .work/prod.keys nup .work/cw.nup 01006E001823C000 \
+            .work/cw_dump/base.nsp
+          .work/nximport/nximport_cli verify .work/cw.nup > .work/cw_nup_list.txt
+
+          python3 - << 'EOF'
+          import os, re, subprocess
+          from pathlib import Path
+
+          entries = Path(".work/cw_nup_list.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+          def find_entry(suffix):
+              for line in entries:
+                  for tok in line.split():
+                      if tok.endswith(suffix):
+                          return tok
+              return None
+
+          def extract_bid(name):
+              entry = find_entry(f"exefs/{name}")
+              if not entry:
+                  raise RuntimeError(f"Entrada exefs/{name} não encontrada no .nup")
+              out_file = Path(f".work/cw_extracted/{name}")
+              subprocess.run([".work/nximport/nximport_cli", "cat", ".work/cw.nup", entry, str(out_file)], check=True)
+              data = out_file.read_bytes()
+              if len(data) < 0x50 or data[:4] != b"NSO0":
+                  raise RuntimeError(f"{name} não é um NSO0 válido")
+              return data[0x40:0x50].hex()
+
+          main_id = (os.environ.get("CW_MAIN_ID_IN") or "").strip().lower() or extract_bid("main")
+          subsdk0_id = (os.environ.get("CW_SUBSDK0_ID_IN") or "").strip().lower() or extract_bid("subsdk0")
+          sdk_id = (os.environ.get("CW_SDK_ID_IN") or "").strip().lower() or extract_bid("sdk")
+          print(f"Build IDs CrossWorlds (v0): main={main_id} subsdk0={subsdk0_id} sdk={sdk_id}")
+
+          # Atualiza game.tsv ANTES do shader_split.py
+          tsv_path = Path("dm/games/01006E001823C000/game.tsv")
+          tsv = tsv_path.read_text(encoding="utf-8")
+          new_build = f"build\tv0\t1.0.0\tmain={main_id}\tsubsdk0={subsdk0_id}\tsdk={sdk_id}"
+          tsv, count = re.subn(r"^build\tv0\t.*$", new_build, tsv, count=1, flags=re.MULTILINE)
+          if count != 1:
+              raise RuntimeError("Linha 'build\tv0' não encontrada em dm/games/01006E001823C000/game.tsv")
+          tsv_path.write_text(tsv, encoding="utf-8", newline="\n")
+          print(f"[OK] game.tsv atualizado com Build IDs reais de CrossWorlds (v0)")
+
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"CW_MAIN_ID={main_id}\n")
+              env.write(f"CW_SUBSDK0_ID={subsdk0_id}\n")
+              env.write(f"CW_SDK_ID={sdk_id}\n")
+          EOF
+
+          sh peanuts/scripts/check-profiles.sh 01006E001823C000
+          python3 dm/games/game.py header 01006E001823C000 /tmp/test_cw.h
+
+          DM_GAME=01006E001823C000 python3 dm/gfx/tools/shader_split.py \
+            .work/cw.nup:base/romfs \
+            .work/cw.nup:base/exefs/main \
+            .work/cw_split \
+            dm/games/01006E001823C000/shader_map.tsv \
+            dm/games/01006E001823C000/shader_facts.tsv \
+            dm/games/01006E001823C000/shader_pairs.tsv \
+            dm/games/01006E001823C000/pso_pairs.tsv
+          ls -lh dm/games/01006E001823C000/shader_*.tsv dm/games/01006E001823C000/pso_pairs.tsv
+          rm -rf .work/cw_dump .work/cw_extracted .work/cw.nup .work/cw_nup_list.txt .work/cw_split
 
       - name: Add ARM Mali GPU support and black-screen fixes (VKA_DRV_ARM)
         run: |
