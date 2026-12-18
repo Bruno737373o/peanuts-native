@@ -375,23 +375,28 @@ jobs:
           sh peanuts/scripts/check-profiles.sh 01006E001823C000
           python3 dm/games/game.py header 01006E001823C000 /tmp/test_cw.h
 
-          # Compila _nxaes (leitura de índices AES de Unreal .pak no Linux) e ooz (caso os arquivos sejam Oodle)
-          mkdir -p peanuts/.build/pymod .work/cw_ue_shaders
+          # Compila _nxaes (AES de índices Unreal .pak no Linux) e unoodle (decodificador Oodle open-source)
+          mkdir -p peanuts/.build/pymod peanuts/.build/ooz .work/cw_ue_shaders
           PY_INC=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['include'])")
           PY_EXT=$(python3 -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
           gcc -O2 -Wall -fPIC -shared -I"$PY_INC" -o "peanuts/.build/pymod/_nxaes${PY_EXT}" dm/peanuts/pack_worker/nxaes.c
-          OODLE_ENV=""
-          if [ -f dm/third_party/ooz/build.sh ] && command -v g++ >/dev/null && command -v patch >/dev/null; then
-            mkdir -p peanuts/.build/ooz
-            if sh dm/third_party/ooz/build.sh "$PWD/peanuts/.build/ooz/unoodle" g++; then
-              OODLE_ENV="DM_OODLE_OOZ=$PWD/peanuts/.build/ooz/unoodle"
-            fi
-          fi
+          sh dm/third_party/ooz/build.sh "$PWD/peanuts/.build/ooz/unoodle" g++
+
+          # Bootstrap: sem shader_map.tsv prévio, ooz_split.begin() desabilita o ooz dentro do shader_split.py.
+          # Por isso pré-decodificamos os arquivos .ushaderbytecode com ue_ondevice.decode + unoodle aqui
+          # e passamos a pasta pronta via DM_UE_SHADERS para o shader_split.py.
+          PYTHONPATH="$PWD/dm/gfx/tools:$PWD/peanuts/.build/pymod${PYTHONPATH:+:$PYTHONPATH}" \
+          DM_OODLE_OOZ="$PWD/peanuts/.build/ooz/unoodle" \
+          python3 - << 'PYEOF'
+          import os, ue_ondevice
+          out_dir = os.path.abspath(".work/cw_ue_shaders")
+          ue_ondevice.decode(".work/cw.nup:base/romfs", ".work/cw.nup:base/exefs/main", out_dir)
+          PYEOF
 
           PYTHONPATH="$PWD/peanuts/.build/pymod${PYTHONPATH:+:$PYTHONPATH}" \
-          DM_UE_DECODE="$PWD/.work/cw_ue_shaders" \
+          DM_UE_SHADERS="$PWD/.work/cw_ue_shaders" \
           DM_GAME=01006E001823C000 \
-          env $OODLE_ENV python3 dm/gfx/tools/shader_split.py \
+          python3 dm/gfx/tools/shader_split.py \
             .work/cw.nup:base/romfs \
             .work/cw.nup:base/exefs/main \
             .work/cw_split \
